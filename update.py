@@ -50,6 +50,7 @@ def current(root):
     p=root/'current'/'release.json'
     return read(p,{'version':'2.0.0' if (root/'bridge.py').exists() else '0.0.0'}).get('version','0.0.0')
 def activate(root, target):
+    root, target = root.resolve(), target.resolve()
     if not target.is_dir() or target.parent.resolve()!=(root/'releases').resolve(): raise ValueError('Invalid release directory')
     link=root/('current.tmp-'+str(os.getpid()))
     try:

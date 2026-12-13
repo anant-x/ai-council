@@ -34,6 +34,14 @@ class V3(unittest.TestCase):
         with patch.object(u,'fetch',side_effect=[env,raw]):self.assertEqual(u.update(self.root)['version'],next_version)
         self.assertEqual(u.current(self.root),next_version);self.assertEqual(u.rollback(self.root)['version'],u.VERSION)
         with self.assertRaises(ValueError):u.verify_envelope(json.dumps({'payload':base64.b64encode(body+b' ').decode(),'signature':base64.b64encode(sig).decode()}).encode(),pub.read_bytes())
+    def test_activate_through_symlinked_home_parent(self):
+        target = u.install(self.root, b.HERE).resolve()
+        alias = Path(self.tmp.name) / 'alias'
+        alias.symlink_to(self.root.parent.resolve(), target_is_directory=True)
+        u.activate(alias / self.root.name, target)
+        self.assertEqual((self.root / 'current').readlink(), Path('releases') / target.name)
+        self.assertEqual((self.root / 'current').resolve(), target)
+
     def test_logged_peer_and_metrics(self):
         with patch.object(b,'call',return_value={'text':'answer','model':'mock','usage':{'total_tokens':12},'seconds':2}):
             self.assertEqual(b.logged_peer('openai','test','task')['text'],'answer')
