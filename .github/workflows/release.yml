@@ -1,0 +1,62 @@
+name: AI Council release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  release:
+    if: github.repository == 'anant-x/ai-council' && (github.event_name == 'push' || github.ref == 'refs/heads/main')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065b # v5.6.0
+        with:
+          python-version: '3.11'
+      - name: Test and package
+        env:
+          SIGNING_KEY: ${{ secrets.COUNCIL_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          VERSION=$(python -c 'from update import VERSION; print(VERSION)')
+          TAG="v$VERSION"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$GITHUB_REF_NAME" = "$TAG"
+          fi
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          if [[ -n "$SIGNING_KEY" ]]; then
+            umask 077
+            KEY=$(mktemp)
+            trap 'rm -f "$KEY"' EXIT
+            printf '%s' "$SIGNING_KEY" > "$KEY"
+            python publish.py --key "$KEY" --url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/AI_Council_$VERSION.zip"
+          else
+            # A bootstrap release can be installed manually; never publish an unsigned update manifest.
+            test "$VERSION" = "3.0.0" || { echo "::error::Configure the repository signing secret before releasing updates."; exit 1; }
+            python -m unittest -v
+            mkdir -p dist
+            python -c 'from update import FILES, VERSION; from zipfile import ZipFile, ZIP_DEFLATED; z=ZipFile(f"dist/AI_Council_{VERSION}.zip","w",ZIP_DEFLATED); [z.write(f,"ai_council/"+f) for f in FILES]; z.close()'
+          fi
+          (cd dist && sha256sum *.zip > SHA256SUMS)
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=(dist/*.zip dist/SHA256SUMS dist/*manifest.json)
+          if [[ -f dist/manifest.json ]]; then
+            note='Includes the signed stable update manifest.'
+          else
+            note='First release; install manually. Automatic updates require the maintainer to configure release signing.'
+          fi
+          tag_args=(--verify-tag)
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            tag_args=(--target "$GITHUB_SHA")
+          fi
+          gh release create "$RELEASE_TAG" "${assets[@]}" "${tag_args[@]}" --title "AI Council $RELEASE_TAG" --notes "$note" --latest

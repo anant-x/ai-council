@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+.env
+.env.*
+*.pem
+*.key
+*.sqlite*
+*.db*
+dist/
+.ai-council/
+update-config.json
+update-history.json
+update-highwater.json
+models.json
