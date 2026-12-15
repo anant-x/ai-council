@@ -10,6 +10,19 @@ A standalone, local multi-AI collaboration workspace. Runs independently of Oper
 - Provider performance reports for up to 500 recent live runs: successes, errors, mean response latency and reported tokens. These are operational statistics, not quality scores or actual monetary cost.
 - Versioned releases, atomic activation, signed manifest verification, checksum validation, startup checks, manual rollback and update history. No release feed or signing key is bundled.
 
+## Verify the v3.0.0 download
+
+Download `AI_Council_3.0.0.zip` and `SHA256SUMS` from the [v3.0.0 release](https://github.com/anant-x/ai-council/releases/tag/v3.0.0) into the same directory. Before extracting the ZIP, run the command for your operating system from that directory:
+
+```sh
+# macOS
+shasum -a 256 -c SHA256SUMS
+# Linux
+sha256sum -c SHA256SUMS
+```
+
+Continue only if the ZIP reports `OK`. If the check fails, do not run the installer; download the files again from the release page. This checks the ZIP against GitHub's published checksum; it does not turn this manual release into a signed automatic update.
+
 ## Upgrade from v2 or install fresh
 Close any existing Council Terminal session with Control+C. Extract v3 and run `bash Launch.command` inside the extracted `ai_council` folder. It installs into the same `~/.ai-council` directory. The v2 history database and `models.json` are left intact; old program files are backed up under `legacy-v2`. Global skill/MCP paths still refer to `~/.ai-council/bridge.py`, now a stable dispatcher. Session-only API keys must be reentered; environment keys are unchanged. Custom `AI_COUNCIL_HOME` is respected, but the default skill commands assume the default directory. Verify:
 
