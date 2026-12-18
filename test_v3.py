@@ -46,8 +46,48 @@ class V3(unittest.TestCase):
         with patch.object(b,'call',return_value={'text':'answer','model':'mock','usage':{'total_tokens':12},'seconds':2}):
             self.assertEqual(b.logged_peer('openai','test','task')['text'],'answer')
         r=b.get_run(b.history()[0]['id']);self.assertEqual(r['status'],'completed');self.assertEqual(r['call_limit'],1);self.assertEqual(b.metrics()['providers'][0]['tokens'],12)
+    def test_structured_decision_and_reference_validation(self):
+        seen=[]
+        def fake(p,m,prompt,*a):
+            seen.append(prompt)
+            if 'PHASE: Final synthesis' not in prompt:
+                text='Public answer '+p
+            else:
+                import re
+                refs=re.findall(r'^SOURCE (R\d+) ',prompt,re.M)
+                text=json.dumps({'recommendation':{'text':'Test this','refs':refs+['R9999']},'agreements':[{'text':'Agree','refs':refs}], 'disagreements':[{'text':'Unverified','refs':[refs[0],'R9999']}], 'next_steps':[], 'uncertainties':'A test.'})
+            return {'text':text,'usage':{},'seconds':0,'model':'mock'}
+        with patch.object(b,'call',side_effect=fake):
+            r=b.get_run(b.start(dict(task='test',agents=[{'provider':'demo-a'},{'provider':'demo-b'}],mode='parallel'),False))
+        reply=next(e for e in r['events'] if e.get('phase')=='Final synthesis' and e['kind']=='reply')
+        d=reply['decision']; refs=d['recommendation']['refs']
+        self.assertEqual(len(refs),2); self.assertNotIn('R9999',refs)
+        for ref in refs: self.assertEqual(r['events'][int(ref[1:])-1]['kind'],'reply')
+        self.assertTrue(d['agreements'][0]['cross_member_refs']);self.assertFalse(d['disagreements'][0]['cross_member_refs'])
+        self.assertIn('## Recommendation',reply['text']); self.assertIn('R9999',reply['raw_text'])
+    def test_decision_fallback(self):
+        self.assertIsNone(b.parse_decision('Plain answer only',{'R2':0}))
+        self.assertIsNone(b.parse_decision('{"recommendation":"broken"}',{'R2':0}))
+        r=b.get_run(b.start(dict(task='demo',agents=[{'provider':'demo-a'},{'provider':'demo-b'}],mode='parallel'),False))
+        reply=next(e for e in r['events'] if e.get('phase')=='Final synthesis' and e['kind']=='reply')
+        self.assertTrue(reply['decision']['recommendation']['refs']);self.assertTrue(r['demo'])
+    def test_retry_creates_new_session_without_overwriting_original(self):
+        data=dict(task='demo retry',agents=[{'provider':'demo-a'}])
+        first=b.start(data,False); old=b.get_run(first)
+        second=b.retry_run(first,background=False)
+        self.assertNotEqual(first,second); self.assertEqual(b.get_run(second)['retry_of'],first)
+        self.assertEqual(b.get_run(first),old)
+    def test_retry_requires_live_and_project_consent(self):
+        with patch.object(b,'call',return_value={'text':'mock','usage':{},'seconds':0,'model':'mock'}):
+            first=b.start(dict(task='live',agents=[{'provider':'openai','model':'mock'}],project=str(self.root),allow_project=True),False)
+        with self.assertRaises(ValueError): b.retry_run(first,background=False)
+        with self.assertRaises(ValueError): b.retry_run(first,consent=True,background=False)
+        with patch.object(b,'call',return_value={'text':'mock','usage':{},'seconds':0,'model':'mock'}):
+            second=b.retry_run(first,consent=True,allow_project=True,background=False)
+        self.assertEqual(b.get_run(second)['retry_of'],first)
     def test_zip_path_rejection(self):
         a=io.BytesIO()
         with zipfile.ZipFile(a,'w') as z:z.writestr('ai_council/../../evil','bad')
         with self.assertRaises(ValueError):u.unpack(a.getvalue(),Path(self.tmp.name))
 if __name__=='__main__':unittest.main()
+

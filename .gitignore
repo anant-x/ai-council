@@ -13,3 +13,4 @@ update-config.json
 update-history.json
 update-highwater.json
 models.json
+.venv/
