@@ -122,7 +122,7 @@ final class EngineController: ObservableObject {
     private func refreshHealth() {
         guard !healthRequestInFlight, let base = candidateURL, let child = process else { return }
         healthRequestInFlight = true
-        var req = URLRequest(url: base.appendingPathComponent("native/health"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
+        var req = URLRequest(url: base.appendingPathComponent("native").appendingPathComponent("health"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
         req.setValue(healthKey, forHTTPHeaderField: "X-Council-Health-Key")
         session.dataTask(with: req) { [weak self, weak child] data, response, _ in
             DispatchQueue.main.async {
@@ -147,7 +147,7 @@ final class EngineController: ObservableObject {
 
     func prepareUpdate(_ completion: @escaping (Bool) -> Void) {
         guard let base = candidateURL, process != nil else { completion(false); return }
-        var req = URLRequest(url: base.appendingPathComponent("native/prepare-update"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 18)
+        var req = URLRequest(url: base.appendingPathComponent("native").appendingPathComponent("prepare-update"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 18)
         req.httpMethod = "POST"
         req.setValue(healthKey, forHTTPHeaderField: "X-Council-Health-Key")
         session.dataTask(with: req) { data, response, _ in
@@ -411,7 +411,6 @@ struct CouncilRoot: View {
     }
 }
 
-@main
 @MainActor
 struct AICouncilApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
@@ -430,5 +429,44 @@ struct AICouncilApp: App {
                 Button("Software & Recovery…") { updates.showSettings = true }
             }
         }
+    }
+}
+
+// The release runner can exercise the real native-to-bundled-engine handshake
+// without opening a window or touching any normal user's database.
+@main
+struct CouncilEntry {
+    @MainActor static func main() {
+        guard CommandLine.arguments.contains("--native-smoke-test") else {
+            AICouncilApp.main()
+            return
+        }
+        guard ProcessInfo.processInfo.environment["AI_COUNCIL_HOME"] != nil else {
+            fputs("Native smoke test requires an isolated AI_COUNCIL_HOME.\n", stderr)
+            exit(1)
+        }
+        let engine = EngineController.shared
+        engine.start()
+        let deadline = Date().addingTimeInterval(30)
+        while engine.url == nil && engine.failure == nil && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        guard engine.url != nil else {
+            fputs("Native engine handshake failed: \(engine.failure ?? engine.healthSummary)\n", stderr)
+            engine.stop()
+            exit(1)
+        }
+        var prepared: Bool?
+        engine.prepareUpdate { prepared = $0 }
+        let backupDeadline = Date().addingTimeInterval(20)
+        while prepared == nil && Date() < backupDeadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        engine.stop()
+        guard prepared == true else {
+            fputs("Native update preparation failed.\n", stderr)
+            exit(1)
+        }
+        print("Native application handshake and authenticated backup preparation passed.")
     }
 }

@@ -46,7 +46,7 @@ with tempfile.TemporaryDirectory() as home:
         assert native("health")["version"]==call("app")["version"]
         assert native("health")["active"]==0
         assert len(call("providers")) >= 18
-        i = call("start", {"task": "Packaged offline smoke test", "agents": [{"provider":"demo-a"},{"provider":"demo-b"},{"provider":"demo-c"}], "chair":2, "rounds":1})["id"]
+        i = call("start", {"task": "Packaged offline smoke test", "agents": [{"provider":"demo-a"},{"provider":"demo-b"},{"provider":"demo-c"}], "chair":2, "mode":"debate", "rounds":3})["id"]
         try:
             native("prepare-update", post=True)
             raise AssertionError("Update preparation allowed during active session")

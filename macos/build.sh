@@ -49,5 +49,6 @@ test -L "$VERIFIED/Contents/Frameworks/Sparkle.framework/Sparkle"
 codesign --verify --deep --strict "$VERIFIED"
 lipo "$VERIFIED/Contents/MacOS/AI Council" -verify_arch "$ARCH"
 "$PYTHON" "$ROOT/macos/smoke_test.py" "$VERIFIED/Contents/Resources/engine/council-engine"
+AI_COUNCIL_HOME="$WORK/native-smoke-home" "$VERIFIED/Contents/MacOS/AI Council" --native-smoke-test
 (cd "$ROOT/dist/macos" && shasum -a 256 "$(basename "$ZIP")" > "$(basename "$ZIP").sha256")
 echo "Built $ZIP"
