@@ -50,10 +50,15 @@ jobs:
         run: test "$(uname -m)" = arm64
       - name: Test existing engine
         run: python -m unittest -v
-      - name: Build native application and smoke-test the packaged engine
+      - name: Build native application and smoke-test the exact ZIP
+        env:
+          COUNCIL_SPARKLE_PUBLIC_KEY: ${{ vars.COUNCIL_SPARKLE_PUBLIC_KEY }}
         run: |
           python -m pip install -r macos/requirements-build.txt
-          bash macos/build.sh
+          bash macos/fetch_sparkle.sh "$RUNNER_TEMP/sparkle"
+          SPARKLE_DIST="$RUNNER_TEMP/sparkle" bash macos/build.sh
+      - name: Verify signed update and reject tampering
+        run: bash macos/test_signing.sh "$RUNNER_TEMP/sparkle"
       - name: Upload Mac app
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

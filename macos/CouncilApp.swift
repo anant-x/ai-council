@@ -8,6 +8,21 @@ final class EngineController: ObservableObject {
     @Published private(set) var url: URL?
     @Published private(set) var failure: String?
     var activeSession = false
+    @Published private(set) var healthSummary = "Engine starting…"
+    @Published private(set) var backupSummary = "Backup status unavailable"
+    @Published private(set) var healthWarning: String?
+    private var candidateURL: URL?
+    private var healthKey = ""
+    private var heartbeat: Timer?
+    private var lastHealth: Date?
+    private var healthRequestInFlight = false
+    private var ownedActive = 0
+    private let session = URLSession(configuration: .ephemeral)
+    var hasActiveOrUnknownSessions: Bool {
+        guard process != nil else { return false }
+        guard let lastHealth, Date().timeIntervalSince(lastHealth) < 12 else { return true }
+        return ownedActive > 0 || activeSession
+    }
     private var process: Process?
     private var output: Pipe?
     private var errors: Pipe?
@@ -19,6 +34,10 @@ final class EngineController: ObservableObject {
         failure = nil
         activeSession = false
         buffer = Data()
+        candidateURL = nil; healthWarning = nil; lastHealth = nil; ownedActive = 0
+        healthSummary = "Engine starting…"; backupSummary = "Backup status unavailable"
+        healthRequestInFlight = false
+        healthKey = UUID().uuidString + UUID().uuidString
         guard let exe = Bundle.main.resourceURL?.appendingPathComponent("engine/council-engine"),
               FileManager.default.isExecutableFile(atPath: exe.path) else {
             failure = "The bundled Council engine is missing. Reinstall the complete AI Council app."
@@ -30,6 +49,7 @@ final class EngineController: ObservableObject {
         child.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
         var env = ProcessInfo.processInfo.environment
         env["AI_COUNCIL_DESKTOP_PARENT"] = String(ProcessInfo.processInfo.processIdentifier)
+        env["AI_COUNCIL_DESKTOP_HEALTH_KEY"] = healthKey
         // Finder/LaunchServices often supplies a much shorter PATH than a terminal.
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let paths = [env["PATH"] ?? "", "\(home)/.local/bin", "\(home)/.claude/local", "\(home)/.npm-global/bin", "\(home)/.cargo/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
@@ -54,6 +74,9 @@ final class EngineController: ObservableObject {
             DispatchQueue.main.async {
                 guard let self = self, self.process === stopped else { return }
                 self.releasePipes()
+                self.heartbeat?.invalidate(); self.heartbeat = nil
+                self.candidateURL = nil; self.lastHealth = nil
+                self.healthSummary = "Engine stopped"
                 self.process = nil
                 self.url = nil
                 self.activeSession = false
@@ -75,7 +98,7 @@ final class EngineController: ObservableObject {
     }
 
     private func consume(_ data: Data) {
-        guard url == nil else { return }
+        guard candidateURL == nil else { return }
         buffer.append(data)
         while let newline = buffer.firstIndex(of: 10) {
             let line = String(decoding: buffer[..<newline], as: UTF8.self)
@@ -87,11 +110,77 @@ final class EngineController: ObservableObject {
                   let port = candidate.port, (1...65535).contains(port),
                   candidate.path == "/", candidate.user == nil, candidate.password == nil,
                   candidate.query == nil, candidate.fragment == nil else { continue }
-            url = candidate
+            candidateURL = candidate
+            refreshHealth()
+            heartbeat = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.refreshHealth() }
             buffer.removeAll()
             return
         }
         if buffer.count > 8192 { buffer.removeAll() }
+    }
+
+    private func refreshHealth() {
+        guard !healthRequestInFlight, let base = candidateURL, let child = process else { return }
+        healthRequestInFlight = true
+        var req = URLRequest(url: base.appendingPathComponent("native/health"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
+        req.setValue(healthKey, forHTTPHeaderField: "X-Council-Health-Key")
+        session.dataTask(with: req) { [weak self, weak child] data, response, _ in
+            DispatchQueue.main.async {
+                guard let self, let child, self.process === child, self.candidateURL == base else { return }
+                self.healthRequestInFlight = false
+                guard let data, (response as? HTTPURLResponse)?.statusCode == 200,
+                      let info = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      let version = info["version"] as? String,
+                      version == (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String),
+                      let active = info["active"] as? Int, (info["desktop"] as? Bool) == true else {
+                    self.healthWarning = "Engine health check failed. Open Software & recovery to reconnect or restart."
+                    self.healthSummary = "Engine health is unverified"
+                    return
+                }
+                self.lastHealth = Date(); self.ownedActive = active; self.healthWarning = nil
+                self.backupSummary = info["backup"] as? String ?? "Backup status unavailable"
+                self.healthSummary = "Engine v\(version) · Online · \(active) active session(s)"
+                if self.url == nil { self.url = base }
+            }
+        }.resume()
+    }
+
+    func prepareUpdate(_ completion: @escaping (Bool) -> Void) {
+        guard let base = candidateURL, process != nil else { completion(false); return }
+        var req = URLRequest(url: base.appendingPathComponent("native/prepare-update"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 18)
+        req.httpMethod = "POST"
+        req.setValue(healthKey, forHTTPHeaderField: "X-Council-Health-Key")
+        session.dataTask(with: req) { data, response, _ in
+            let result = data.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String:Any] }
+            let ok = (response as? HTTPURLResponse)?.statusCode == 200 && (result?["ready"] as? Bool) == true
+            DispatchQueue.main.async { completion(ok) }
+        }.resume()
+    }
+
+    func confirmRestart() {
+        let alert = NSAlert()
+        alert.messageText = "Restart the local Council engine?"
+        alert.informativeText = "Running requests will not automatically retry. Saved replies are retained; requests already sent may still be billed."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Restart")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        let child = process
+        stop()
+        if let child, child.isRunning {
+            DispatchQueue.global().async { [weak self] in
+                // Do not launch another owner while the old worker is still stopping.
+                for _ in 0..<30 {
+                    if !child.isRunning { break }
+                    Thread.sleep(forTimeInterval: 0.1)
+                }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if child.isRunning {
+                        self.failure = "The previous engine is still shutting down. Quit and reopen AI Council."
+                    } else { self.start() }
+                }
+            }
+        } else { start() }
     }
 
     private func releasePipes() {
@@ -102,6 +191,8 @@ final class EngineController: ObservableObject {
 
     func stop() {
         let child = process
+        heartbeat?.invalidate(); heartbeat = nil
+        candidateURL = nil; lastHealth = nil; healthRequestInFlight = false
         process = nil
         url = nil
         activeSession = false
@@ -111,21 +202,47 @@ final class EngineController: ObservableObject {
     }
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         EngineController.shared.start()
+        MacUpdates.shared.start()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard EngineController.shared.activeSession else { return .terminateNow }
-        let alert = NSAlert()
-        alert.messageText = "A council session is still running."
-        alert.informativeText = "Quitting stops the local engine. Remote requests already sent may still finish and may be billed. Saved replies will remain in history."
-        alert.addButton(withTitle: "Keep running")
-        alert.addButton(withTitle: "Quit AI Council")
-        return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+        let engine = EngineController.shared
+        if engine.hasActiveOrUnknownSessions {
+            let alert = NSAlert()
+            alert.messageText = "A council session is active or engine state is unverified."
+            alert.informativeText = MacUpdates.shared.pendingInstallation
+                ? "Finish active sessions before applying the software update. If the engine is disconnected, use Software & recovery."
+                : "Quitting stops the local engine. Remote requests already sent may still finish and may be billed. Saved replies remain in history."
+            alert.addButton(withTitle: "Keep running")
+            if MacUpdates.shared.pendingInstallation {
+                alert.informativeText += " If you explicitly quit anyway, a request may be interrupted and a pre-update backup cannot be guaranteed."
+            }
+            alert.addButton(withTitle: "Quit anyway")
+            return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+        }
+        // When an update is staged, atomically prevent new runs and snapshot the DB
+        // before Sparkle replaces the bundle. Never claim backup success on timeout.
+        if MacUpdates.shared.pendingInstallation {
+            engine.prepareUpdate { ok in
+                if ok { sender.reply(toApplicationShouldTerminate: true) }
+                else {
+                    let alert = NSAlert()
+                    alert.messageText = "Update was not prepared"
+                    alert.informativeText = "A history backup could not be confirmed. Keep the app running and use Software & recovery, or explicitly quit despite the missing backup."
+                    alert.addButton(withTitle: "Keep running")
+                    alert.addButton(withTitle: "Quit anyway")
+                    sender.reply(toApplicationShouldTerminate: alert.runModal() == .alertSecondButtonReturn)
+                }
+            }
+            return .terminateLater
+        }
+        return .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -141,6 +258,7 @@ struct CouncilWebView: NSViewRepresentable {
         configuration.websiteDataStore = .nonPersistent()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.userContentController.add(context.coordinator, name: "councilActivity")
+        configuration.userContentController.add(context.coordinator, name: "councilUpdateSettings")
         let web = WKWebView(frame: .zero, configuration: configuration)
         web.navigationDelegate = context.coordinator
         web.uiDelegate = context.coordinator
@@ -152,6 +270,7 @@ struct CouncilWebView: NSViewRepresentable {
     static func dismantleNSView(_ web: WKWebView, coordinator: Coordinator) {
         web.stopLoading()
         web.configuration.userContentController.removeScriptMessageHandler(forName: "councilActivity")
+        web.configuration.userContentController.removeScriptMessageHandler(forName: "councilUpdateSettings")
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler {
@@ -164,9 +283,12 @@ struct CouncilWebView: NSViewRepresentable {
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard message.name == "councilActivity", message.frameInfo.isMainFrame,
-                  local(message.frameInfo.request.url), let active = message.body as? Bool else { return }
-            EngineController.shared.activeSession = active
+            guard message.frameInfo.isMainFrame, local(message.frameInfo.request.url) else { return }
+            if message.name == "councilActivity", let active = message.body as? Bool {
+                EngineController.shared.activeSession = active
+            } else if message.name == "councilUpdateSettings", message.body as? String == "open" {
+                Task { @MainActor in MacUpdates.shared.showSettings = true }
+            }
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -255,7 +377,16 @@ struct CouncilWebView: NSViewRepresentable {
 
 struct CouncilRoot: View {
     @ObservedObject var engine: EngineController
+    @ObservedObject var updates: MacUpdates
     var body: some View {
+        VStack(spacing: 0) {
+            if let warning = updates.installationWarning ?? engine.healthWarning {
+                HStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
+                    Text(warning).font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Software & recovery") { updates.showSettings = true }
+                }.padding(10).background(Color(nsColor: .windowBackgroundColor))
+            }
         Group {
             if let url = engine.url {
                 CouncilWebView(url: url).id(url)
@@ -274,22 +405,30 @@ struct CouncilRoot: View {
                     }
                 }.padding(40).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }.frame(minWidth: 780, minHeight: 590)
+        .sheet(isPresented: $updates.showSettings) { MacUpdateSettings(updates: updates, engine: engine) }
     }
 }
 
 @main
+@MainActor
 struct AICouncilApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @StateObject private var engine = EngineController.shared
+    @StateObject private var updates = MacUpdates.shared
     var body: some Scene {
         Window("AI Council", id: "main") {
-            CouncilRoot(engine: engine)
+            CouncilRoot(engine: engine, updates: updates)
         }
         .defaultSize(width: 1270, height: 820)
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(replacing: .newItem) {}
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { updates.check() }.disabled(!updates.canCheck)
+                Button("Software & Recovery…") { updates.showSettings = true }
+            }
         }
     }
 }

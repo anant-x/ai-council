@@ -85,6 +85,24 @@ class V3(unittest.TestCase):
         with patch.object(b,'call',return_value={'text':'mock','usage':{},'seconds':0,'model':'mock'}):
             second=b.retry_run(first,consent=True,allow_project=True,background=False)
         self.assertEqual(b.get_run(second)['retry_of'],first)
+    def test_atomic_backup_preserves_data_without_keys(self):
+        import sqlite3
+        b.save_model('openai','model-id')
+        rid=b.start(dict(task='preserve me',agents=[{'provider':'demo-a'}]),False)
+        b.KEYS['openai']='test-session-key-not-persisted'
+        try:
+            self.assertEqual(b.backup_history('startup','4.1.0'),'History backup saved')
+            target=self.root/'backups'/'4.1.0-startup'
+            self.assertTrue((target/'history.db').exists())
+            with sqlite3.connect(target/'history.db') as db:
+                row=db.execute('SELECT payload FROM runs WHERE id=?',(rid,)).fetchone()
+                self.assertIn('preserve me',row[0]); self.assertNotIn('test-session-key-not-persisted',row[0])
+                self.assertEqual(db.execute('PRAGMA quick_check').fetchone()[0],'ok')
+            self.assertEqual(json.loads((target/'models.json').read_text())['openai'],'model-id')
+            self.assertEqual(b.backup_history('startup','4.1.0'),'Backup already exists for this version')
+            self.assertEqual(b.backup_history('pre-update','4.1.0'),'History backup saved')
+            self.assertEqual(len(list((self.root/'backups').glob('*/history.db'))),2)
+        finally: b.KEYS.pop('openai',None)
     def test_zip_path_rejection(self):
         a=io.BytesIO()
         with zipfile.ZipFile(a,'w') as z:z.writestr('ai_council/../../evil','bad')

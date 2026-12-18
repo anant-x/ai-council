@@ -2,7 +2,7 @@
 import base64, contextlib, fcntl, hashlib, json, os, re, shutil, subprocess, sys, tempfile, urllib.request, zipfile
 from pathlib import Path
 from urllib.parse import urlsplit
-VERSION='4.0.0'
+VERSION='4.1.0'
 FILES=('bridge.py','index.html','update.py','README.md','Launch.command','test_bridge.py','test_v3.py','publish.py','release-workflow.yml')
 MAX_ARCHIVE=20_000_000
 BOOT='''#!/usr/bin/env python3

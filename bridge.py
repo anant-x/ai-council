@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """AI Council: local multi-provider collaboration, CLI, and read-only MCP server."""
-import argparse, concurrent.futures as cf, datetime, hmac, json, os, re, secrets, shutil, signal, sqlite3, subprocess, sys, threading, time, urllib.request, urllib.error, webbrowser
+import argparse, concurrent.futures as cf, datetime, hmac, json, os, re, secrets, shutil, signal, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error, webbrowser
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlsplit, parse_qs
@@ -29,7 +29,7 @@ PROVIDERS={
  'codex':('Codex CLI','','','cli'), 'claude':('Claude Code CLI','','','cli'),
  'demo-a':('Demo Architect','','','demo'), 'demo-b':('Demo Critic','','','demo'), 'demo-c':('Demo Synthesizer','','','demo')}
 LOCK=threading.RLock(); KEYS={}; RUNS={}; CANCEL={}; EXEC=cf.ThreadPoolExecutor(max_workers=8); MAX_BODY=200000; ACTIVE_LIMIT=2
-DESKTOP_MODE=False; CHILDREN=set(); CHILD_LOCK=threading.RLock()
+DESKTOP_MODE=False; CHILDREN=set(); CHILD_LOCK=threading.RLock(); DRAINING=False; BACKUP_STATUS="Not requested"
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs): return None
 HTTP=urllib.request.build_opener(NoRedirect())
@@ -44,6 +44,42 @@ def db():
     try:
         with c: yield c
     finally: c.close()
+def backup_history(reason='startup', version=None):
+    """Private, consistent SQLite snapshot, with atomic directory publication."""
+    version=version or updater.VERSION
+    if not re.fullmatch(r'\d+\.\d+\.\d+',version): raise ValueError('Invalid backup version.')
+    if reason not in ('startup','pre-update'): raise ValueError('Invalid backup reason.')
+    src=ROOT/'history.db'
+    if not src.is_file(): return 'No existing history'
+    base=ROOT/'backups'; base.mkdir(mode=0o700,parents=True,exist_ok=True)
+    os.chmod(base,0o700)
+    name=f'{version}-{reason}' if reason=='startup' else f'{version}-{reason}-{time.time_ns()}'
+    target=base/name
+    if target.is_dir(): return 'Backup already exists for this version'
+    stage=Path(tempfile.mkdtemp(prefix='.snapshot-',dir=base))
+    try:
+        deadline=time.monotonic()+12
+        def progress(*_):
+            if time.monotonic()>deadline: raise TimeoutError('History backup timed out.')
+        source=sqlite3.connect(src,timeout=5)
+        try:
+            dest=sqlite3.connect(stage/'history.db')
+            try:
+                source.backup(dest,pages=128,progress=progress,sleep=.05)
+                if dest.execute('PRAGMA quick_check').fetchone()[0]!='ok': raise RuntimeError('Backup integrity check failed.')
+            finally: dest.close()
+        finally: source.close()
+        os.chmod(stage/'history.db',0o600)
+        model_file=ROOT/'models.json'
+        if model_file.is_file():
+            # Model IDs are configuration, not session credentials.
+            updater.atomic(stage/'models.json',model_file.read_bytes())
+        updater.write(stage/'snapshot.json',{'version':version,'reason':reason,'created':time.time()})
+        if target.exists(): return 'Backup already exists for this version'
+        os.rename(stage,target)
+        return 'History backup saved'
+    finally:
+        shutil.rmtree(stage,ignore_errors=True)
 def config():
     try: return json.loads((ROOT/'models.json').read_text())
     except (OSError,ValueError): return {}
@@ -315,6 +351,7 @@ def start(d, background=True, retry_of=None):
     r=validate(d); r.update(id=secrets.token_hex(8),created=time.time(),status='running',events=[],pid=os.getpid())
     if retry_of: r['retry_of']=retry_of
     with LOCK:
+        if DRAINING: raise ValueError('The desktop engine is preparing to quit for an update.')
         if sum(x['status']=='running' for x in RUNS.values())>=ACTIVE_LIMIT: raise ValueError('Two runs already active.')
         RUNS[r['id']]=r; CANCEL[r['id']]=threading.Event(); event(r,'run_started',calls=r['call_limit'],demo=r['demo'])
     if background: threading.Thread(target=execute,args=(r,CANCEL[r['id']]),daemon=True).start()
@@ -348,9 +385,28 @@ def install():
     print('Dashboard: python3 ~/.ai-council/bridge.py serve\nConfigure model IDs: python3 ~/.ai-council/bridge.py model PROVIDER MODEL\nMCP: python3 ~/.ai-council/bridge.py mcp')
 
 def serve(port=8765, opening=True, desktop=False):
-    global DESKTOP_MODE
-    DESKTOP_MODE=desktop
+    global DESKTOP_MODE, DRAINING, BACKUP_STATUS
+    DESKTOP_MODE=desktop; DRAINING=False
+    if desktop:
+        try: BACKUP_STATUS=backup_history()
+        except Exception: BACKUP_STATUS='Backup failed; open Recovery before updating'
     init(); token=secrets.token_urlsafe(32)
+    health_key=os.getenv('AI_COUNCIL_DESKTOP_HEALTH_KEY','') if desktop else ''
+    def health():
+        with LOCK:
+            return {'version':updater.VERSION,'desktop':desktop,'pid':os.getpid(),
+                    'active':sum(r['status']=='running' for r in RUNS.values()),
+                    'draining':DRAINING,'backup':BACKUP_STATUS}
+    def prepare_update():
+        global DRAINING, BACKUP_STATUS
+        with LOCK:
+            if any(r['status']=='running' for r in RUNS.values()): raise ValueError('Wait for active council sessions to finish.')
+            DRAINING=True
+            try: BACKUP_STATUS=backup_history('pre-update')
+            except Exception:
+                DRAINING=False; BACKUP_STATUS='Backup failed; update not prepared'
+                raise RuntimeError('Could not create a verified history backup.')
+            return {'ready':True,'backup':BACKUP_STATUS}
     if desktop:
         signal.signal(signal.SIGTERM,shutdown_desktop)
         parent=os.getenv('AI_COUNCIL_DESKTOP_PARENT')
@@ -370,13 +426,18 @@ def serve(port=8765, opening=True, desktop=False):
             payload=json.dumps(data,ensure_ascii=False).encode() if typ=='application/json' else data.encode()
             self.send_response(code); self.send_header('Content-Type',typ+'; charset=utf-8'); self.send_header('Content-Length',str(len(payload))); self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('X-Frame-Options','DENY'); self.send_header('Referrer-Policy','no-referrer'); self.send_header('Content-Security-Policy',"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"); self.end_headers(); self.wfile.write(payload)
         def authorized(self): return self.allowed() and hmac.compare_digest(self.headers.get('X-Council-Token',''),token)
+        def native_authorized(self): return bool(health_key) and self.allowed() and hmac.compare_digest(self.headers.get('X-Council-Health-Key',''),health_key)
         def do_GET(self):
             if not self.allowed(): return self.send_data({'error':'Forbidden'},403)
             path=urlsplit(self.path).path
             if path=='/': return self.send_data((HERE/'index.html').read_text().replace('__COUNCIL_TOKEN__',token),typ='text/html')
+            if path=='/native/health':
+                if not self.native_authorized(): return self.send_data({'error':'Forbidden'},403)
+                return self.send_data(health())
             if not self.authorized(): return self.send_data({'error':'Forbidden'},403)
             try:
                 if path=='/api/app': return self.send_data({'version':updater.VERSION,'desktop':desktop})
+                if path=='/api/health': return self.send_data(health())
                 if path=='/api/providers': return self.send_data(status())
                 if path=='/api/history': return self.send_data(history())
                 if path=='/api/teams': return self.send_data(team_list())
@@ -386,6 +447,10 @@ def serve(port=8765, opening=True, desktop=False):
                 return self.send_data({'error':'Unknown route'},404)
             except Exception as e: return self.send_data({'error':scrub(str(e))[:500]},400)
         def do_POST(self):
+            if urlsplit(self.path).path=='/native/prepare-update':
+                if not self.native_authorized(): return self.send_data({'error':'Forbidden'},403)
+                try: return self.send_data(prepare_update())
+                except Exception as e: return self.send_data({'error':scrub(str(e))[:500]},409)
             if not self.authorized(): return self.send_data({'error':'Forbidden'},403)
             try:
                 n=int(self.headers.get('Content-Length','0'))
@@ -480,7 +545,8 @@ def main():
     p=sub.add_parser('models'); p.add_argument('provider',choices=PROVIDERS)
     p=sub.add_parser('ask'); p.add_argument('provider',choices=PROVIDERS); p.add_argument('--model',default=''); p.add_argument('--project',default=''); p.add_argument('question',nargs='?')
     p=sub.add_parser('council'); p.add_argument('--agents',required=True); p.add_argument('--mode',choices=['parallel','debate','review','pipeline'],default='debate'); p.add_argument('--rounds',type=int,default=1); p.add_argument('--project',default=''); p.add_argument('question',nargs='?')
-    a=ap.parse_args(); init()
+    a=ap.parse_args()
+    if a.command!='serve': init()
     if a.command=='install': install()
     elif a.command=='serve': serve(a.port,not a.no_open and not a.desktop,a.desktop)
     elif a.command=='mcp': mcp()

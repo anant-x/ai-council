@@ -11,17 +11,20 @@ trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$ROOT/dist/macos"
 APP="$ROOT/dist/macos/AI Council.app"
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
+SPARKLE="${SPARKLE_DIST:-$WORK/sparkle}"
+if [[ -z "${SPARKLE_DIST:-}" ]]; then bash "$ROOT/macos/fetch_sparkle.sh" "$SPARKLE"; fi
+ditto "$SPARKLE/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
 "$PYTHON" -m PyInstaller --noconfirm --clean --onedir --name council-engine \
   --target-arch "$ARCH" --add-data "$ROOT/index.html:." --collect-data certifi \
   --distpath "$WORK/dist" --workpath "$WORK/build" --specpath "$WORK" "$ROOT/bridge.py"
 ditto "$WORK/dist/council-engine" "$APP/Contents/Resources/engine"
 xcrun swiftc -swift-version 5 -target "$ARCH-apple-macosx13.0" \
-  -O -parse-as-library "$ROOT/macos/CouncilApp.swift" -framework AppKit -framework SwiftUI -framework WebKit \
+  -O -parse-as-library "$ROOT/macos/CouncilApp.swift" "$ROOT/macos/MacUpdates.swift" -framework AppKit -framework SwiftUI -framework WebKit \
+  -F "$APP/Contents/Frameworks" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
   -o "$APP/Contents/MacOS/AI Council"
 cp "$ROOT/macos/Info.plist" "$APP/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$APP/Contents/Info.plist"
+"$PYTHON" "$ROOT/macos/configure_updates.py" "$APP/Contents/Info.plist" "$VERSION"
 xcrun swift "$ROOT/macos/Icon.swift" "$WORK/icon.png"
 mkdir "$WORK/AppIcon.iconset"
 for size in 16 32 128 256 512; do
@@ -33,9 +36,18 @@ iconutil -c icns "$WORK/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icn
 # Ad-hoc signing for local testing. Not Apple Developer ID/notarized distribution.
 codesign --force --deep --sign - "$APP"
 codesign --verify --deep --strict "$APP"
-"$PYTHON" "$ROOT/macos/smoke_test.py" "$APP/Contents/Resources/engine/council-engine"
 ZIP="$ROOT/dist/macos/AI_Council_Mac_${VERSION}_${ARCH}.zip"
 rm -f "$ZIP"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
+# Test the *exact* distributable ZIP: extraction, framework symlinks, signing,
+# architecture, executable path with spaces, and real engine health/demo.
+EXTRACT="$WORK/Verified Extract"
+mkdir "$EXTRACT"
+ditto -x -k "$ZIP" "$EXTRACT"
+VERIFIED="$EXTRACT/AI Council.app"
+test -L "$VERIFIED/Contents/Frameworks/Sparkle.framework/Sparkle"
+codesign --verify --deep --strict "$VERIFIED"
+lipo -verify_arch "$ARCH" "$VERIFIED/Contents/MacOS/AI Council"
+"$PYTHON" "$ROOT/macos/smoke_test.py" "$VERIFIED/Contents/Resources/engine/council-engine"
 (cd "$ROOT/dist/macos" && shasum -a 256 "$(basename "$ZIP")" > "$(basename "$ZIP").sha256")
 echo "Built $ZIP"
