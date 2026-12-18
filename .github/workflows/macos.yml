@@ -10,7 +10,7 @@ on:
       - '.github/workflows/macos.yml'
   workflow_dispatch:
   push:
-    branches: [main, 'desktop/**']
+    branches: [main]
     paths:
       - 'bridge.py'
       - 'index.html'

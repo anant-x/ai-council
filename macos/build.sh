@@ -47,7 +47,7 @@ ditto -x -k "$ZIP" "$EXTRACT"
 VERIFIED="$EXTRACT/AI Council.app"
 test -L "$VERIFIED/Contents/Frameworks/Sparkle.framework/Sparkle"
 codesign --verify --deep --strict "$VERIFIED"
-lipo -verify_arch "$ARCH" "$VERIFIED/Contents/MacOS/AI Council"
+lipo "$VERIFIED/Contents/MacOS/AI Council" -verify_arch "$ARCH"
 "$PYTHON" "$ROOT/macos/smoke_test.py" "$VERIFIED/Contents/Resources/engine/council-engine"
 (cd "$ROOT/dist/macos" && shasum -a 256 "$(basename "$ZIP")" > "$(basename "$ZIP").sha256")
 echo "Built $ZIP"

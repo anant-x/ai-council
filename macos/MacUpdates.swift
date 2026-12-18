@@ -17,6 +17,7 @@ final class MacUpdates: NSObject, ObservableObject, SPUUpdaterDelegate {
     @Published private(set) var pendingInstallation = false
     @Published private(set) var lastCheck: Date?
     private var controller: SPUStandardUpdaterController?
+    private var checkObservation: NSKeyValueObservation?
 
     var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Unknown" }
     var build: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "Unknown" }
@@ -46,6 +47,9 @@ final class MacUpdates: NSObject, ObservableObject, SPUUpdaterDelegate {
         guard controller == nil else { refresh(); return }
         let c = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: self, userDriverDelegate: nil)
         controller = c
+        checkObservation = c.updater.observe(\.canCheckForUpdates, options: [.initial, .new]) { [weak self] _, _ in
+            Task { @MainActor in self?.refresh() }
+        }
         c.startUpdater()
         status = "Signed update service initialized"
         refresh()
