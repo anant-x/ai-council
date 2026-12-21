@@ -1,5 +1,44 @@
-# AI Council 3.0
+# AI Council 4.1
 A standalone, local multi-AI collaboration workspace. Runs independently of Operator. GitHub hosts the optional release feed. Python 3.9+; standard library only for collaboration; OpenSSL is required for signed updates. Tested with the available Python runtime. macOS/Linux supported in design; the versioned installer uses POSIX file locking and symlinks, so Windows is not supported by this distribution.
+
+## macOS desktop app (v4.1)
+### Reliable, signed Mac updates
+The Mac app uses [Sparkle 2.11](https://sparkle-project.org/documentation/) for complete-bundle updates. In the dashboard choose **Settings → Open Mac software & recovery**, or use the application menu. Builds with the project's pinned public key automatically check the signed stable feed, and by default automatically download verified updates and install them on quit. Both settings are adjustable. Sparkle manages download, validation, extraction and replacement; the Python CLI updater remains separate.
+
+Move the app to /Applications or ~/Applications before opening it. If macOS App Translocation is detected, or the running app is outside those locations, the app explains the problem and opens Applications. No quarantine bypass or blanket Gatekeeper disabling is performed. The native settings show the exact running bundle path, app version, engine health, pending update state, and last update check. The native shell uses authenticated five-second engine heartbeats; it verifies the engine version before showing the web dashboard. Restarting the engine never silently retries a paid provider call.
+
+Existing local history is backed up once on a new app version, and a verified fresh SQLite snapshot is created before a prepared update. The engine refuses to prepare while its own sessions are active and blocks new starts after preparation. Backups live in ~/.ai-council/backups (or the configured data home), contain private history and model defaults, and are not sent anywhere. Keep them private and manage disk use; snapshots are retained rather than silently deleted. If an update cannot be prepared, the app warns before quitting. An explicit forced quit may interrupt a call or bypass the snapshot. Sparkle validates and installs safely, but **automatic post-launch rollback is not implemented**; the Recovery panel links to previous releases and local backups for manual recovery.
+
+### One-time secure release publishing (owner only)
+On a Mac with GitHub CLI authenticated as the repository owner, run `bash macos/setup_signing.sh` from the repository checkout. The script fetches the pinned Sparkle distribution, generates/reuses the council-specific Ed25519 key in the login Keychain, exports it only to a private temporary file, stores the private seed as the Actions secret `COUNCIL_SPARKLE_PRIVATE_KEY`, and stores the public key as `COUNCIL_SPARKLE_PUBLIC_KEY`. It refuses to overwrite an unrelated configured key. Do not put the private key in chat or source control. Keep a secure recovery copy of your Keychain signing key; ad-hoc signed apps cannot transparently rotate a lost key.
+
+After the code is merged to main, run `gh workflow run macos-release.yml --repo anant-x/ai-council --ref main`. The workflow builds and tests the *extracted, exact* app ZIP, signs and verifies the archive and feed, rejects unsigned or non-increasing releases, publishes a version-specific Mac release, re-downloads and verifies its bytes, and advances the stable appcast in the dedicated mac-updates branch last. It never changes which CLI release is latest. If the stable feed write failed after publication, rerunning the workflow can recover the existing published bytes rather than overwrite them. Versions are immutable once published. CI also tests signing with a disposable key, rejecting tampered archives and feeds.
+
+The first signing-enabled build must be installed manually; thereafter updaters trust that pinned public key. Preview builds without the public key still run, but explicitly show that updates are unconfigured. Apple Developer ID signing and notarization still require an Apple developer account and are not supplied by Sparkle signing. The release uses ad-hoc code signing pending that setup.
+
+
+The SwiftUI + WebKit shell runs the existing Python council engine as an owned, bundled local process. It starts on an ephemeral loopback port, uses the existing data directory (`~/.ai-council`), and never launches a browser or Terminal. The app closes its own engine when quitting. An in-flight remote provider request may still finish and be billed.
+
+**Apple Silicon (M1–M4 and later), macOS 13 or later:** the [Mac app workflow](https://github.com/anant-x/ai-council/actions/workflows/macos.yml) builds and smoke-tests an architecture-specific ZIP. From a successful run, download the `AI-Council-Mac-Apple-Silicon` artifact, extract the outer artifact and the contained Mac ZIP, move **AI Council.app** to Applications, and launch it from there. The contained checksum is for the Mac ZIP. This build is ad-hoc signed, not Apple Developer ID signed or notarized. macOS may block an unnotarized app; verify the GitHub build source and checksum, or build locally. Use macOS's normal app-specific approval flow if you trust this build; do not disable Gatekeeper system-wide.
+
+The Mac bundle contains its own Python runtime; no separate Python installation or shell is required to launch it. API keys can be entered in Teams & providers and remain in memory until quit. Codex and Claude Code still need to be installed and authenticated separately. Finder launches do not inherit your shell startup files; the app searches common executable locations, but custom version-manager paths and environment-only API keys may not be available. The Python CLI, MCP, and signed CLI updater remain separate and compatible with the same history and teams. The app deliberately separates in-place CLI updates from Sparkle complete-bundle Mac updates. Automatic Mac updates require the one-time signing setup above; notarization remains separate.
+
+### Desktop workflow
+- **New council:** select a saved team or build an ordered roster (up to eight members, including repeated providers), set a chair and mode, add context, and authorize live sharing.
+- **Live session:** compare member replies side by side by phase, with honest queued, running, completed, failed and interrupted states. Stop prevents new calls after requests in flight finish. Retry explicitly creates a new, separately recorded council session with the same roster and context; it reruns the entire council, not just one failed call.
+- **Decision:** the chair is asked for a structured recommendation, agreements, disagreements, next steps and uncertainties. Source links point to exact saved public replies. Invalid source IDs are removed; claims citing fewer than two distinct members are flagged. These are model attributions, not independently verified facts. A chair that returns unstructured text still has its original answer displayed with a clear limitation.
+- Saved teams, history, provider setup, metrics, transcript export and the prior CLI are preserved. Offline demo remains an explicitly labeled scripted simulation.
+
+### Build locally
+On a Mac with the Xcode Command Line Tools and Python 3.11 installed:
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r macos/requirements-build.txt
+python -m unittest -v
+bash macos/build.sh
+```
+The result is `dist/macos/AI Council.app` plus a ZIP and checksum. The build script targets the host architecture; the hosted build targets arm64. Move the app to Applications. The separately distributed CLI release still follows the signed-update policy below; building the Mac app does not publish or change the CLI release feed.
 
 ## What's new in v3
 - Save and reuse teams across all projects, including model IDs, roles, chair, mode and call limits. No secrets are saved in teams. The CLI and MCP can run saved teams too.
@@ -115,4 +154,5 @@ The MCP server provides saved-team listing and execution in addition to individu
 ## Scope and validation
 This is a runnable personal prototype, not an unlimited autonomous developer or a production multi-tenant service. Real provider calls require your credentials; offline and mocked tests verify the application mechanics. The dashboard can import small text and code files into the visible context field; it cannot attach binary files or entire folders. It has no automatic repo sync, image/audio tools, remote/cloud chat control, hard monetary cap, or ability to join this exact ChatGPT conversation. Adding those is future work. Actual results depend on provider availability and model capability.
 
-Run tests: `python3 -m unittest -v test_bridge.py test_v3.py` from the extracted folder.
+Run tests: `python3 -m unittest -v` from the extracted folder.
+
